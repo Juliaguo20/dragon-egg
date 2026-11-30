@@ -1,7 +1,7 @@
 import * as THREE from 'three';
 import {DRAGONS,STORY,CARDS,EGG,POWER,ATTACKS} from './content.js';
 import {FLOOR,rand,V,mat,mesh,preload,prop,shadow,rockGeo,cracks,makeDragon,gem,flame,cloud,Effects,scenery,bolt,frog} from './world.js';
-import {startSensor,sensorActive,drag,updateCamera} from './ar.js';
+import {startSensor,drag,updateCamera} from './ar.js';
 
 const $=id=>document.getElementById(id);
 const show=(id,v=true)=>$(id).classList.toggle('hidden',!v);
@@ -15,7 +15,9 @@ const scene=new THREE.Scene(), camera=new THREE.PerspectiveCamera(66,1,.01,50), 
 scene.add(new THREE.HemisphereLight(0xdbe8ff,0x4a342a,1.7));
 const sun=new THREE.DirectionalLight(0xffd2a0,2.2); sun.position.set(1,2,1.5); scene.add(sun,world);
 const fx=new Effects(scene);
-function resize(){renderer.setSize(innerWidth,innerHeight); camera.aspect=innerWidth/innerHeight; camera.setViewOffset(innerWidth,innerHeight,0,innerHeight*.08,innerWidth,innerHeight)}
+function resize(){renderer.setSize(innerWidth,innerHeight); camera.aspect=innerWidth/innerHeight;
+  // narrow phones get a slightly wider lens, so every scene fits from side to side
+  camera.fov=clamp(2*Math.atan(Math.tan(THREE.MathUtils.degToRad(20))/camera.aspect)*180/Math.PI,66,80); camera.setViewOffset(innerWidth,innerHeight,0,innerHeight*.08,innerWidth,innerHeight)}
 addEventListener('resize',resize); resize();
 
 /* ---------- sound ---------- */
@@ -57,7 +59,7 @@ const saved=()=>{try{return JSON.parse(localStorage.getItem(SAVE))}catch(e){retu
 const clearSave=()=>{try{localStorage.removeItem(SAVE)}catch(e){}};
 
 let phase='loading', T=0, phaseT=0, run=0;
-let tickers=[], tapHandler=null, moveHandler=null, holding=false, lastP=null, downAt=null, windy=false, ambient=null, tracked=null;
+let tickers=[], tapHandler=null, moveHandler=null, holding=false, lastP=null, downAt=null, windy=false, ambient=null;
 const dragons={};
 const clock=new THREE.Clock();
 
@@ -67,18 +69,27 @@ function every(fn){const id=run;tickers.push(dt=>id===run&&fn(dt)!==false)}
 function tween(sec,fn,done){let t=0;every(dt=>{t+=dt;const k=Math.min(1,t/sec);fn(k*k*(3-2*k),k);if(k===1){done&&done();return false}})}
 
 function setPhase(p){
-  phase=p; phaseT=0; run++; tickers=[]; tapHandler=moveHandler=null; windy=false; tracked=null; clearTags();
+  phase=p; phaseT=0; run++; tickers=[]; tapHandler=moveHandler=null; windy=false; clearTags();
   show('meter',false); show('scanner',false); show('hearts',p==='battle');
   $('dock').classList.toggle('pass',false); clue(''); actions();
 }
 function clearWorld(){world.clear();fx.clear();loose.forEach(o=>scene.remove(o));loose=[];ambient=null;Object.values(dragons).forEach(d=>scene.remove(d.root))}
 let loose=[];
-/* Turn the scene so that "angle 0" is wherever the player is facing now. */
-function recenter(){const f=camera.getWorldDirection(V());if(Math.hypot(f.x,f.z)>.05)world.rotation.y=Math.atan2(-f.x,-f.z);else world.rotation.y=0;world.updateMatrixWorld(true)}
+/* The game floats in front of the player: it trails the phone a little, but can never leave the screen. */
+const view={yaw:0,pitch:0}, SLACK=.07;
+function follow(dt,snap){
+  const f=camera.getWorldDirection(V()), flat=Math.hypot(f.x,f.z), r=V(1,0,0).applyQuaternion(camera.quaternion);
+  const goal={yaw:flat>.3?Math.atan2(-f.x,-f.z):Math.atan2(-r.z,r.x),pitch:Math.asin(clamp(f.y,-1,1))};
+  for(const k of ['yaw','pitch']){
+    const gap=()=>Math.atan2(Math.sin(goal[k]-view[k]),Math.cos(goal[k]-view[k]));
+    view[k]+=gap()*(snap?1:Math.min(1,dt*2.5));
+    const d=gap(); if(Math.abs(d)>SLACK)view[k]=goal[k]-Math.sign(d)*SLACK;
+  }
+  world.rotation.set(view.pitch,view.yaw,0,'YXZ'); world.updateMatrixWorld(true);
+}
+const recenter=()=>follow(0,true);
 const at=(deg,dist,y)=>{const a=THREE.MathUtils.degToRad(deg);return V(Math.sin(a)*dist,y,-Math.cos(a)*dist)};
 const worldPos=o=>o.getWorldPosition(V());
-const inFront=(x,y,z)=>world.worldToLocal(camera.localToWorld(V(x,y,-z)));
-const lookHint=()=>sensorActive()?'Move your phone to look around.':'Drag to look around.';
 const say=t=>{$('msg').textContent=t};
 const clue=t=>{$('clue').textContent=t};
 function actions(...list){
@@ -106,34 +117,22 @@ function drawTags(){
   }
 }
 function place(d,pos,scale){d.root.position.copy(pos);d.root.scale.setScalar(scale);d.root.rotation.set(0,0,0);d.spin.rotation.set(0,0,0);d.play('Flying_loop');world.add(d.root);return d}
-/* Keeps a dragon circling around the player until paused. */
-function fly(d,{angle=0,dist=2.3,y=.15,speed=.5}={}){
-  const o={a:angle,paused:false,blend:1,from:V()};
+/* Keeps a dragon flying slow loops in front of the player until paused. */
+function fly(d,{x=0,y=.15,dist=2.2,width=.3,speed=.6,start=0}={}){
+  const o={a:start,paused:false,blend:1,from:V()};
   o.resume=()=>{o.from.copy(d.root.position);o.blend=0;o.paused=false;d.play('Flying_loop')};
-  every(dt=>{
+  const step=dt=>{
     if(o.paused)return; o.a+=speed*dt;
-    const p=V(Math.sin(o.a)*dist,y+Math.sin(T*1.7+angle)*.18,-Math.cos(o.a)*dist);
+    const p=V(x+Math.sin(o.a)*width,y+Math.sin(o.a*2+start)*.07,-dist+Math.cos(o.a)*.22);
     o.blend=Math.min(1,o.blend+dt*.8); d.root.position.copy(o.blend<1?o.from.clone().lerp(p,o.blend):p);
-    const dir=Math.sign(speed); d.root.rotation.set(0,Math.atan2(Math.cos(o.a)*dir,Math.sin(o.a)*dir),0);
-  });
+    d.root.rotation.set(0,Math.atan2(Math.cos(o.a)*width,-Math.sin(o.a)*.22),0);
+  };
+  step(0); every(step);
   return o;
 }
-function face(d,target){const p=world.localToWorld(d.root.position.clone());d.root.lookAt(target.x,p.y,target.z)}
+function face(d,target){const l=world.worldToLocal(target.clone()).sub(d.root.position);d.root.rotation.set(0,Math.atan2(l.x,l.z),0)}
 /* Fly to a spot, then turn toward a target. */
 function swoop(d,to,target,sec,done){const from=d.root.position.clone();tween(sec,k=>{d.root.position.lerpVectors(from,to,k);face(d,target)},done)}
-function aim(o){
-  const v=worldPos(o).applyMatrix4(camera.matrixWorldInverse), n=v.clone().applyMatrix4(camera.projectionMatrix);
-  return {on:v.z<0&&Math.abs(n.x)<.95&&n.y<.8&&n.y>-.5,v,n};
-}
-function track(o,label,delay=0){tracked={o,label,from:T+delay}}
-function drawArrow(){
-  const el=$('arrow'), a=tracked&&T>=tracked.from?aim(tracked.o):null;
-  if(!a||a.on){show('arrow',false);return}
-  const side=Math.atan2(a.v.x,-a.v.z); let x=innerWidth/2,y=innerHeight*.4,text;
-  if(Math.abs(side)>.28){const r=side>0;x=r?innerWidth-85:85;text=r?`${tracked.label} ▶`:`◀ ${tracked.label}`}
-  else if(a.v.y>0){y=innerHeight*.18;text=`▲ ${tracked.label}`}else{y=innerHeight*.58;text=`▼ ${tracked.label}`}
-  el.textContent=text; el.style.left=x+'px'; el.style.top=y+'px'; show('arrow');
-}
 /* Small drifting particles all around, so the real room becomes the scene. */
 function weather(kind){ambient={kind,t:0}}
 
@@ -166,11 +165,12 @@ function useCard(card){
   return true;
 }
 
-/* Dragons you have already hatched keep flying around you. */
+/* Dragons you have already hatched keep flying where you can see them. */
 function companions(){
-  CARDS.slice(0,S.step).filter(c=>c.type==='egg').forEach((c,i)=>{
-    const fed=CARDS.slice(0,S.step).some(g=>g.type==='gem'&&g.dragon===c.dragon), a=.35+i*2.1, y=.4+i*.08;
-    place(dragons[c.dragon],at(a*57.3,2.3,y),fed?.9:.55); fly(dragons[c.dragon],{angle:a,dist:2.3,y,speed:.45});
+  const mine=CARDS.slice(0,S.step).filter(c=>c.type==='egg');
+  mine.forEach((c,i)=>{
+    const fed=CARDS.slice(0,S.step).some(g=>g.type==='gem'&&g.dragon===c.dragon), x=(i-(mine.length-1)/2)*.42;
+    place(dragons[c.dragon],at(0,2.4,.48),fed?.75:.5); fly(dragons[c.dragon],{x,y:.48+(i%2)*.12,dist:2.5,width:mine.length>1?.16:.4,start:i*2.1});
   });
 }
 
@@ -225,7 +225,7 @@ $('codeok').onclick=()=>{
 /* ---------- touch ---------- */
 const ray=new THREE.Raycaster(), ndc=new THREE.Vector2();
 function hit(e,objects){ndc.set(e.clientX/innerWidth*2-1,1-e.clientY/innerHeight*2);ray.setFromCamera(ndc,camera);return ray.intersectObjects(objects,true)[0]}
-const near=(e,o,r=90)=>{if(!aim(o).on&&worldPos(o).applyMatrix4(camera.matrixWorldInverse).z>0)return false;const [x,y]=screenOf(o);return Math.hypot(e.clientX-x,e.clientY-y)<r};
+const near=(e,o,r=90)=>{if(worldPos(o).applyMatrix4(camera.matrixWorldInverse).z>0)return false;const [x,y]=screenOf(o);return Math.hypot(e.clientX-x,e.clientY-y)<r};
 const screenOf=o=>{const v=worldPos(o).project(camera);return[(v.x+1)/2*innerWidth,(1-v.y)/2*innerHeight]};
 $('touch').addEventListener('pointerdown',e=>{initAudio();holding=true;lastP=[e.clientX,e.clientY];downAt=[e.clientX,e.clientY];try{$('touch').setPointerCapture(e.pointerId)}catch(x){}});
 $('touch').addEventListener('pointermove',e=>{if(!holding)return;const p=[e.clientX,e.clientY];if(moveHandler)moveHandler(lastP,p);else drag(p[0]-lastP[0],p[1]-lastP[1]);lastP=p});
@@ -239,7 +239,6 @@ function eggScene(card){
   setPhase('find'); clearWorld(); recenter(); weather(kind); companions();
   say(info.find);
   const stage=scenery(kind); stage.position.copy(at(0,2.1,FLOOR-.08)); world.add(stage);
-  const middle=new THREE.Object3D(); middle.position.y=.2; stage.add(middle);
   // two rocks on a ledge at the back, three in front: all five fit on one screen
   const spots=[[-.25,.13,-.17],[.25,.13,-.17],[-.43,0,.2],[0,0,.27],[.43,0,.2]];
   const which=Math.floor(Math.random()*5);
@@ -255,7 +254,6 @@ function eggScene(card){
     return m;
   });
   stage.scale.setScalar(.2); tween(.9,k=>stage.scale.setScalar(.2+.8*k)); sfx.chirp();
-  track(middle,card.title.includes('Egg')?card.title:'Eggs',2);
   const ring=mesh(new THREE.TorusGeometry(.17,.012,6,36),new THREE.MeshBasicMaterial({color:0xffe27a}),egg.position.x,egg.position.y-.11,egg.position.z);
   ring.rotation.x=Math.PI/2; ring.visible=false; stage.add(ring); debugEgg=egg; debugTarget=rocks[(which+1)%5];
   const ripple=()=>{for(const d of [0,.28])later(d,()=>{
@@ -341,9 +339,8 @@ function hatch(card,egg,shine){
 function born(card,eggPos){
   const kind=card.dragon, info=EGG[kind], d=dragons[kind];
   setPhase('born'); clearWorld(); recenter(); weather(kind); fx.burst(0x8d9298,eggPos,26); sfx.crack(); sfx.chirp();
-  const home=inFront(0,-.05,1.3);
+  const home=at(0,1.5,0);
   place(d,home,.7); d.play('Idle_loop'); face(d,V()); say(`A baby ${DRAGONS[kind].name}!`);
-  track(d.root,'Baby dragon',.5);
   tween(.6,k=>d.root.scale.setScalar(.15+.55*k));
   later(1.8,()=>{
     say(info.baby);
@@ -351,8 +348,7 @@ function born(card,eggPos){
     else{fx.puff(kind==='fire'?'smoke':'bubble',kind==='fire'?0x333333:0xbdf2ff,d.mouth(),18,.14,.2);sfx.thud()}
   });
   later(3.6,()=>{
-    say('It flutters around you. Turn and watch it!'); fly(d,{angle:0,dist:1.7,y:-.1,speed:.55}).resume();
-    track(d.root,'Baby dragon');
+    say('Look, it can fly!'); fly(d,{y:0,dist:1.7,width:.22}).resume();
     actions([`💎 Find the ${DRAGONS[kind].gem}`,()=>{S.step++;hunt()}]);
   });
   hud(); $('count').textContent=$('count').textContent.replace(/🥚 \d/,`🥚 ${CARDS.slice(0,S.step+1).filter(c=>c.type==='egg').length}`);
@@ -363,18 +359,17 @@ function gemScene(card){
   const kind=card.dragon, D=DRAGONS[kind], d=dragons[kind];
   setPhase('gem'); clearWorld(); recenter(); weather(kind);
   const side=Math.random()<.5?-1:1;
-  place(d,at(0,1.9,0),.7); const orbit=fly(d,{angle:0,dist:1.9,y:0,speed:.6*side});
-  const g=gem(D.gemColor,.12); const home=at(side*rand(100,165),1.5,-.25); g.position.copy(home); world.add(g); debugTarget=g;
-  say(`The ${D.gem} is floating somewhere around you. Find it and tap it! ${lookHint()}`);
-  every(()=>{g.rotation.y=T*1.6;g.position.y=home.y+Math.sin(T*3)*.05});
-  track(g,D.gem,6);
+  place(d,at(0,2.2,.42),.65); const orbit=fly(d,{y:.42,width:.34});
+  const g=gem(D.gemColor,.12); const home=at(0,1.7,-.06); g.position.copy(home); world.add(g); debugTarget=g;
+  say(`The ${D.gem} is floating in front of you. Tap it!`);
+  every(()=>{g.rotation.y=T*1.6;g.position.set(home.x+Math.sin(T*.8)*.28,home.y+Math.sin(T*1.9)*.09,home.z)});
   tapHandler=e=>{
     if(!near(e,g))return; tapHandler=null; sfx.chirp();
-    setPhase('feed'); orbit.paused=true; say('Your dragon swoops in to eat it…'); track(g,D.gem);
+    setPhase('feed'); orbit.paused=true; say('Your dragon swoops in to eat it…');
     const gp=g.position.clone(), beside=gp.clone().multiplyScalar(.82).add(V(0,.12,0));
     swoop(d,beside,worldPos(g),1.4,()=>{
       tween(.7,k=>{g.position.lerpVectors(gp,world.worldToLocal(d.mouth()),k);g.scale.setScalar(1-k*.85)},()=>{
-        world.remove(g); sfx.win(); fx.puff('spark',D.gemColor,worldPos(d.root),50,.5,.4); say('Gulp! Your dragon is growing!'); track(d.root,D.name);
+        world.remove(g); sfx.win(); fx.puff('spark',D.gemColor,worldPos(d.root),50,.5,.4); say('Gulp! Your dragon is growing!');
         tween(1.4,k=>d.root.scale.setScalar(.7+.5*k),()=>tryPower(card));
       });
     });
@@ -382,30 +377,28 @@ function gemScene(card){
 }
 function tryPower(card){
   const kind=card.dragon, d=dragons[kind], D=DRAGONS[kind];
-  const from=d.root.position.clone();
   setPhase('power'); weather(kind);
-  const orbit=fly(d,{angle:Math.atan2(from.x,-from.z),dist:1.9,y:.1,speed:.55}); orbit.resume();
-  // the target appears somewhere away from where the player is looking
-  const look=inFront(0,0,1), base=Math.atan2(look.x,-look.z)*180/Math.PI, deg=base+(Math.random()<.5?-1:1)*rand(80,140);
-  const holder=new THREE.Group(); holder.position.copy(at(deg,1.9,FLOOR+.1)); world.add(holder); let extra, name, height=.4;
-  if(kind==='fire'){name='Torch';extra=mesh(new THREE.CylinderGeometry(.03,.045,.45,6),mat(0x6b4a2e),0,.22,0);holder.add(extra);height=.45}
-  if(kind==='water'){name='Campfire';extra=flame(2.4);holder.add(extra);height=.15;
+  const orbit=fly(d,{y:.42,width:.3}); orbit.resume();
+  const side=Math.random()<.5?-1:1;
+  const holder=new THREE.Group(); holder.position.set(side*.34,FLOOR+.12,-1.9); world.add(holder); let extra, height=.4;
+  if(kind==='fire'){extra=mesh(new THREE.CylinderGeometry(.03,.045,.45,6),mat(0x6b4a2e),0,.22,0);holder.add(extra);height=.45}
+  if(kind==='water'){extra=flame(2.4);holder.add(extra);height=.15;
     for(const a of [.8,-.8]){const log=mesh(new THREE.CylinderGeometry(.033,.033,.32,6),mat(0x6b4a2e),0,.02,0);log.rotation.set(Math.PI/2,0,a);holder.add(log)}}
-  if(kind==='wind'){name='Dark cloud';extra=cloud();holder.position.y=.15;holder.add(extra);height=0}
+  if(kind==='wind'){extra=cloud();holder.position.y=-.1;holder.add(extra);height=0}
   const mark=new THREE.Object3D(); mark.position.y=height; holder.add(mark); debugTarget=mark;
-  say(`New power! ${POWER[kind].try}`); track(mark,name,4);
+  say(`New power! ${POWER[kind].try}`);
   tapHandler=e=>{
-    if(!near(e,mark,110))return; tapHandler=null; orbit.paused=true; say('Watch your dragon!'); track(mark,name);
+    if(!near(e,mark,110))return; tapHandler=null; orbit.paused=true; say('Watch your dragon!');
     const target=worldPos(mark);
-    swoop(d,inFront(-.32,-.2,1.25),target,1.1,()=>{
-      d.play('Attack'); sfx.power(kind); fx.stream(kind,d.mouth(),target,100);
+    swoop(d,V(-side*.28,.08,-1.7),target,1.1,()=>{
+      d.play('Attack'); sfx.power(kind); fx.stream(kind,d.mouth(),worldPos(mark),100);
       later(.9,()=>{
         if(kind==='fire'){const f=flame(1.8);f.position.y=height;holder.add(f);every(()=>{f.scale.y=1+Math.sin(T*15)*.15})}
         if(kind==='water'){tween(.8,k=>extra.scale.setScalar(2.4*(1-k)+.001));fx.puff('smoke',0xcccccc,target,14,.15,.25)}
         if(kind==='wind')tween(1,k=>{extra.position.x=k*1.6;extra.userData.mat.opacity=.96*(1-k);extra.rotation.z=k*3});
       });
       later(1.8,()=>{
-        orbit.resume(); say(POWER[kind].done); sfx.win(); S.step++; hud(); save(); track(d.root,D.name,2);
+        orbit.resume(); say(POWER[kind].done); sfx.win(); S.step++; hud(); save();
         const last=S.step>=CARDS.length;
         actions([last?'⚔️ Face the Storm Dragon':'🥚 Find the next egg',()=>last?battleIntro():hunt()]);
       });
@@ -452,7 +445,7 @@ function battleStage(){
     });
   };
   move(0); every(move);
-  debugTarget=boss.root; track(boss.root,'Storm Dragon',1);
+  debugTarget=boss.root;
   return {boss,path,members,stone,bolts};
 }
 const bossTag=(boss,hp)=>tag(boss.root,`👿 STORM DRAGON<span>${'▰'.repeat(hp)}${'▱'.repeat(3-hp)}</span>`,'bad',.5);
@@ -470,7 +463,7 @@ function battleIntro(){
     members.forEach((m,i)=>later(i*.35,()=>{world.add(m.d.root);m.d.root.position.copy(at((i-1)*30,1.7,-1.3));m.resume();teamTag(m)}));
   });
   later(6.5,()=>{
-    say(`Three against one! Keep them on your screen and pick the right dragon for each attack. You have 3 hearts. ${lookHint()}`);
+    say('Three against one! Pick the right dragon for each attack. You have 3 hearts.');
     actions(['Start the battle',battle]);
   });
 }
@@ -490,10 +483,6 @@ function battle(){
     let ready=true;
     const choose=k=>{
       if(!ready)return;
-      if(!aim(boss.root).on){
-        const warn='Turn your phone and get the Storm Dragon on your screen first!'; say(warn); sfx.thud();
-        later(2.5,()=>{if(active&&$('msg').textContent===warn)say(prompt)}); return;
-      }
       ready=false; const m=members[TEAM.indexOf(k)], d=m.d; actions(); m.busy=true; say(`${DRAGONS[k].name}, go!`);
       const to=d.root.position.clone().lerp(boss.root.position,.3);
       swoop(d,to,center(),.8,()=>{
@@ -511,8 +500,8 @@ function battle(){
           sfx.win(); say(a.win);
         });
         later(2.4,()=>{m.resume();round++;
-          if(round<order.length){ // the boss drifts to one side; your dragons follow it
-            say('It is moving! Keep it on your screen.'); path.goal=(path.goal>0?-1:1)*rand(.28,.38); later(3,next);
+          if(round<order.length){ // the boss drifts a little to one side; your dragons follow it
+            say('It is not beaten yet. Get ready!'); path.goal=(path.goal>0?-1:1)*.07; later(3,next);
           }else{bolts.forEach(b=>world.remove(b));bt.el.remove();tags=tags.filter(t=>t!==bt);defeat(boss,path,members,stone)}});
       });
     };
@@ -527,7 +516,7 @@ function battle(){
   say('Here it comes! Keep your eyes on it.'); later(2,next);
 }
 function defeat(boss,path,members,st){
-  actions(); tapHandler=null; show('hearts',false); say('All three attacks are broken! The Storm Dragon drops the Power Stone!'); sfx.roar(); path.paused=true; debugTarget=st; track(st,'Power Stone',2);
+  actions(); tapHandler=null; show('hearts',false); say('All three attacks are broken! The Storm Dragon drops the Power Stone!'); sfx.roar(); path.paused=true; debugTarget=st;
   const from=boss.root.position.clone(), s0=boss.root.scale.x, sf=st.position.clone();
   tween(1.8,k=>{boss.root.position.set(from.x*(1+k*.1),from.y-k*1.4,from.z*(1+k*.1));boss.root.rotation.z=k*3.5;boss.root.scale.setScalar(s0*(1-k*.8))},()=>{
     world.remove(boss.root);
@@ -535,10 +524,10 @@ function defeat(boss,path,members,st){
   const land=sf.clone().setY(0).normalize().multiplyScalar(1.8).setY(-.05);
   tween(1.8,k=>{st.position.lerpVectors(sf,land,k);st.scale.setScalar(1+k*.8)});
   every(()=>{st.rotation.y=T*1.8;st.userData.halo.scale.setScalar(1+.12*Math.sin(T*5))});
-  later(2.6,()=>{say('The Power Stone! Find it and tap it to claim it.');tapHandler=e=>{if(near(e,st,100))finale(st,members.map(m=>m.d))}});
+  later(2.6,()=>{say('Tap the Power Stone to claim it!');tapHandler=e=>{if(near(e,st,100))finale(st,members.map(m=>m.d))}});
 }
 function finale(stone,team){
-  setPhase('finale'); weather('wind'); sfx.win(); say('The Power Stone shines! Fire, water and wind join together!'); track(stone,'Power Stone');
+  setPhase('finale'); weather('wind'); sfx.win(); say('The Power Stone shines! Fire, water and wind join together!');
   const c=stone.position.clone(), up=c.clone().setY(.45);
   every(()=>{stone.rotation.y=T*4});
   tween(1.2,k=>stone.position.lerpVectors(c,up,k));
@@ -557,7 +546,7 @@ function finale(stone,team){
       if(shot<=0){shot=1.1;sfx.power('wind');team.forEach((d,i)=>{d.play('Attack');fx.stream(['fire','water','wind'][i],d.mouth(),worldPos(stone),35)})}
     }
   });
-  later(6,()=>{say('You did it! Watch your three dragons fly together!');sfx.win();tracked=null;
+  later(6,()=>{say('You did it! Watch your three dragons fly together!');sfx.win();
     // a slow victory flight that keeps all three dragons in the same view
     team.forEach((d,i)=>{const base=d.root.position.clone(), start=T; d.play('Flying_loop');
       every(()=>{const t=(T-start)*1.1, k=Math.min(1,t); d.root.position.set(base.x+right.x*Math.sin(t+i*2.1)*.07*k,base.y+(Math.sin(t*1.4+i*2.1)*.12+.08)*k,base.z+right.z*Math.sin(t+i*2.1)*.07*k);d.root.rotation.y=Math.atan2(-base.x,-base.z)+Math.sin(t*.8+i*2.1)*.7*k})});
@@ -576,6 +565,7 @@ function end(){
 /* ---------- loop ---------- */
 function frame(){
   const dt=Math.min(clock.getDelta(),.05); T+=dt; phaseT+=dt;
+  updateCamera(camera); follow(dt);
   const now=tickers; tickers=[]; const keep=now.filter(f=>f(dt)!==false), id=run;
   tickers=keep.concat(tickers);
   const cyc=phaseT%4.5, gust=windy&&cyc<1.5?Math.sin(cyc/1.5*Math.PI):0;
@@ -592,7 +582,7 @@ function frame(){
   }
   world.updateMatrixWorld(true);
   Object.values(dragons).forEach(d=>{if(d.root.parent)d.update(dt)});
-  updateCamera(camera); drawArrow(); drawTags(); fx.update(dt); renderer.render(scene,camera);
+  drawTags(); fx.update(dt); renderer.render(scene,camera);
 }
 
 /* ---------- start ---------- */
@@ -608,12 +598,14 @@ function begin(resume){
 $('story').textContent=STORY;
 $('go').onclick=()=>begin(false);
 $('resume').onclick=()=>begin(true);
-$('again').onclick=()=>{show('arrow',false);clearSave();show('end',false);show('credits',false);show('dock',false);show('hud',false);setPhase('start');clearWorld();history.replaceState(null,'',location.pathname);show('resume',false);show('start')};
+$('again').onclick=()=>{clearSave();show('end',false);show('credits',false);show('dock',false);show('hud',false);setPhase('start');clearWorld();history.replaceState(null,'',location.pathname);show('resume',false);show('start')};
 $('credbtn').onclick=()=>$('credits').classList.toggle('hidden');
 $('mute').onclick=()=>{muted=!muted;$('mute').textContent=muted?'Sound off':'Sound on'};
 
 window.__game={get phase(){return phase},get step(){return S.step},get target(){return debugTarget},
   eggAt:()=>screenOf(debugEgg),targetAt:()=>screenOf(debugTarget),
+  /* dragons currently in the scene whose centre is outside the screen (used for testing) */
+  offscreen:()=>Object.entries(dragons).filter(([k,d])=>d.root.parent&&(()=>{const [x,y]=screenOf(d.root);return x<0||x>innerWidth||y<0||y>innerHeight})()).map(([k,d])=>k+' '+screenOf(d.root).map(Math.round)),
   /* phone angles that point at an object (used for testing) */
   angles:name=>{const p=worldPos(name==='egg'?debugEgg:name==='boss'?dragons.storm.root:debugTarget),d=180/Math.PI;return{alpha:Math.atan2(-p.x,-p.z)*d,beta:90+Math.atan2(p.y,Math.hypot(p.x,p.z))*d,gamma:0}}};
 

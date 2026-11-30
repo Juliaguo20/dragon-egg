@@ -33,9 +33,9 @@ export const EGG = {
 };
 
 export const POWER = {
-  fire:  {try:'Find the torch around you and tap it!', done:'WHOOSH! Fire melts ice and lights the dark.'},
-  water: {try:'Find the campfire around you and tap it!', done:'SPLASH! Water cools anything hot.'},
-  wind:  {try:'Find the dark cloud around you and tap it!', done:'FWOOSH! Wind sweeps clouds away.'}
+  fire:  {try:'Tap the torch!', done:'WHOOSH! Fire melts ice and lights the dark.'},
+  water: {try:'Tap the campfire!', done:'SPLASH! Water cools anything hot.'},
+  wind:  {try:'Tap the dark cloud!', done:'FWOOSH! Wind sweeps clouds away.'}
 };
 
 export const ATTACKS = [
